@@ -7,6 +7,9 @@ public_url: http://bridge.example:8121
 # Bridge listening port
 port: 8121
 
+# Output container: mp4 enables Direct Play on compatible clients; nut keeps legacy output.
+output_container: mp4
+
 # Bitrate configuration
 bitrate_mode: auto
 video_bitrate: 7500000

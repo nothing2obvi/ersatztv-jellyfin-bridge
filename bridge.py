@@ -1,10 +1,11 @@
-"""On-demand IPTV proxy: stream-copy into NUT with bitrate metadata."""
+"""On-demand IPTV proxy: stream-copy into fragmented MP4 or NUT with bitrate metadata."""
 import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
+import struct
 import threading
 import tempfile
 import time
@@ -68,6 +69,127 @@ def measured_metadata_args(measured, ordered):
     return args
 
 
+def mp4_bitrate_hints(config, measured=None, ordered=None):
+    if measured is None:
+        return {b'vide': [config['video_bitrate']], b'soun': [config['audio_bitrate']]}
+    return {kind: [measured[track['index']] for track in ordered if track['codec_type'] == media]
+            for kind, media in ((b'vide', 'video'), (b'soun', 'audio'))}
+
+
+def mp4_atoms(data, start=0, end=None):
+    """Yield validated MP4 box boundaries; initialization headers are size-bounded."""
+    end = len(data) if end is None else end
+    while start < end:
+        if start + 8 > end:
+            raise ValueError('Incomplete MP4 box')
+        size, kind = struct.unpack_from('>I4s', data, start)
+        header = 8
+        if size == 1:
+            if start + 16 > end:
+                raise ValueError('Incomplete extended MP4 box')
+            size = struct.unpack_from('>Q', data, start + 8)[0]
+            header = 16
+        if size == 0:
+            size = end - start
+        if size < header or start + size > end:
+            raise ValueError('Invalid MP4 box size')
+        yield kind, start + header, start + size
+        start += size
+
+
+def mp4_box(kind, payload):
+    return struct.pack('>I4s', len(payload) + 8, kind) + payload
+
+
+def patch_mp4_moov(data, hints):
+    """Add standard btrt hints per track; fragmented media offsets stay relative to moof."""
+    counters = {b'vide': 0, b'soun': 0}
+
+    def children(payload, wanted):
+        for kind, begin, end in mp4_atoms(payload):
+            if kind == wanted:
+                return payload[begin:end]
+        return None
+
+    def rewrite(payload, bitrate=None):
+        result = bytearray()
+        for kind, begin, end in mp4_atoms(payload):
+            body = payload[begin:end]
+            if kind == b'trak':
+                mdia = children(body, b'mdia')
+                hdlr = children(mdia, b'hdlr') if mdia is not None else None
+                media = hdlr[8:12] if hdlr is not None else None
+                values = hints.get(media, [])
+                track_rate = None
+                if values:
+                    track_rate = values[min(counters[media], len(values) - 1)]
+                    counters[media] += 1
+                    if not 0 < track_rate <= 0xffffffff:
+                        raise ValueError('MP4 bitrate hints must fit an unsigned 32-bit integer')
+                body = rewrite(body, track_rate)
+            elif kind in (b'mdia', b'minf', b'stbl'):
+                body = rewrite(body, bitrate)
+            elif kind == b'stsd' and bitrate is not None:
+                entries = bytearray(body[:8])  # version/flags and sample-description count
+                for codec, entry_begin, entry_end in mp4_atoms(body, 8):
+                    entry = body[entry_begin:entry_end]
+                    # ISO visual/audio sample entry headers precede the child boxes.
+                    if codec in (b'avc1', b'avc3', b'hvc1', b'hev1', b'av01', b'vp09'):
+                        skip = 78
+                    elif codec in (b'mp4a', b'ac-3', b'ec-3', b'Opus', b'fLaC'):
+                        version = struct.unpack_from('>H', entry, 8)[0]
+                        skip = {0: 28, 1: 44, 2: 64}.get(version)
+                    else:
+                        skip = None
+                    if skip is not None and len(entry) >= skip:
+                        boxes = bytearray()
+                        for child_kind, child_begin, child_end in mp4_atoms(entry, skip):
+                            if child_kind != b'btrt':
+                                boxes += mp4_box(child_kind, entry[child_begin:child_end])
+                        boxes += mp4_box(b'btrt', struct.pack('>III', 0, bitrate, bitrate))
+                        entry = entry[:skip] + boxes
+                    entries += mp4_box(codec, entry)
+                body = entries
+            result += mp4_box(kind, body)
+        return bytes(result)
+
+    return rewrite(data)
+
+
+def prepare_mp4_header(stream, first, hints):
+    """Wait for and rewrite only the initialization header, never encoded media."""
+    buffered = bytearray(first)
+    offset = 0
+    limit = 8 * 1024 * 1024
+
+    def need(count):
+        if count > limit:
+            raise ValueError('MP4 initialization header exceeds 8 MB')
+        while len(buffered) < count:
+            chunk = stream.read1(min(65536, limit - len(buffered)))
+            if not chunk:
+                raise RuntimeError('Stream ended before MP4 initialization completed')
+            buffered.extend(chunk)
+
+    while True:
+        need(offset + 8)
+        size, kind = struct.unpack_from('>I4s', buffered, offset)
+        header = 8
+        if size == 1:
+            need(offset + 16)
+            size = struct.unpack_from('>Q', buffered, offset + 8)[0]
+            header = 16
+        if size < header:
+            raise ValueError('Invalid MP4 initialization box')
+        need(offset + size)
+        if kind == b'moov':
+            moov = mp4_box(kind, patch_mp4_moov(bytes(buffered[offset + header:offset + size]), hints))
+            return bytes(buffered[:offset]) + moov + bytes(buffered[offset + size:])
+        if kind in (b'moof', b'mdat'):
+            raise ValueError('MP4 media arrived before initialization')
+        offset += size
+
+
 def safe_ffmpeg_diagnostics(detail, args):
     """Return useful FFmpeg messages while suppressing URLs and possible secrets.
 
@@ -120,7 +242,7 @@ def stop_process(process):
     process.stdout.close()
 
 
-def start_remux(args, key):
+def start_remux(args, key, mp4_hints=None):
     """Retry startup only, before any bytes or HTTP headers reach the client."""
     for attempt in range(len(RETRY_DELAYS) + 1):
         attempt_start = time.monotonic()
@@ -129,6 +251,8 @@ def start_remux(args, key):
             try:
                 first = process.stdout.read1(4096)
                 if first and process.poll() in (None, 0):
+                    if mp4_hints is not None:
+                        first = prepare_mp4_header(process.stdout, first, mp4_hints)
                     LOG.info('Channel %s: FFmpeg first output after %.3fs (attempt %d)',
                              key, time.monotonic() - attempt_start, attempt + 1)
                     return process, first
@@ -202,6 +326,9 @@ class Bridge:
     def __init__(self, config):
         self.config = config
         self.bitrate_mode = validate_bitrate_config(config)
+        self.output_container = config.get('output_container', 'mp4')
+        if self.output_container not in ('mp4', 'nut'):
+            raise ValueError('output_container must be mp4 or nut')
         self.ffmpeg_timeout_us = ffmpeg_input_timeout_us(config)
         self.ffmpeg_analysis = ffmpeg_analysis_args(config)
         self.entries = {}
@@ -287,14 +414,15 @@ def handler(bridge):
                     for key, (metadata, _) in entries.items():
                         # Upstream per-channel HTTP options would point at the wrong endpoint.
                         lines.extend(line for line in metadata if not line.startswith(('#EXTVLCOPT:', '#KODIPROP:')))
-                        lines.append(f'{base}/stream/{key}.nut')
+                        lines.append(f'{base}/stream/{key}.{bridge.output_container}')
                     self.send_text(200, '\n'.join(lines) + '\n', 'audio/x-mpegurl')
                 except Exception:
                     LOG.exception('Playlist refresh failed')
                     self.send_text(502, 'Unable to load upstream playlist\n')
                 return
-            key = path.removeprefix('/stream/').removesuffix('.nut')
-            if not path.startswith('/stream/'):
+            extension = path.rsplit('.', 1)[-1]
+            key = path.removeprefix('/stream/').removesuffix('.' + extension)
+            if not path.startswith('/stream/') or extension not in ('nut', 'mp4'):
                 self.send_text(404, 'Unknown endpoint\n')
                 return
             if key not in bridge.entries:
@@ -316,18 +444,31 @@ def handler(bridge):
                 args += ['-i', url, '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-map_metadata', '0']
                 if bridge.bitrate_mode == 'fixed':
                     metadata = fixed_metadata_args(bridge.config)
+                    hints = mp4_bitrate_hints(bridge.config)
                 else:
                     try:
                         measured, ordered = bridge.probe(key, url)
                         metadata = measured_metadata_args(measured, ordered)
+                        hints = mp4_bitrate_hints(bridge.config, measured, ordered)
                     except (RuntimeError, ValueError) as error:
                         if bridge.bitrate_mode != 'fallback':
                             raise
                         LOG.warning('Channel %s: probe failed (%s); using configured bitrates', key, error)
                         metadata = fixed_metadata_args(bridge.config)
-                args += metadata + ['-f', 'nut', 'pipe:1']
-                process, first = start_remux(args, key)
-                LOG.info('Channel %s: request to first NUT bytes %.3fs',
+                        hints = mp4_bitrate_hints(bridge.config)
+                if extension == 'mp4':
+                    # ADTS AAC supplies its decoder config in the first packet.
+                    # Wait for that packet before writing moov/esds; empty_moov
+                    # alone can emit an MP4 header with no AudioSpecificConfig.
+                    args += ['-bsf:a', 'aac_adtstoasc',
+                             '-movflags', '+frag_keyframe+delay_moov+default_base_moof',
+                             '-frag_duration', '1000000', '-write_btrt', '1',
+                             '-flush_packets', '1', '-f', 'mp4', 'pipe:1']
+                    process, first = start_remux(args, key, mp4_hints=hints)
+                else:
+                    args += metadata + ['-f', 'nut', 'pipe:1']
+                    process, first = start_remux(args, key)
+                LOG.info('Channel %s: request to first media bytes %.3fs',
                          key, time.monotonic() - request_start)
             except Exception:
                 LOG.warning('Channel %s: startup failed after %.3fs',
@@ -341,11 +482,11 @@ def handler(bridge):
                 return
             try:
                 self.send_response(200)
-                self.send_header('Content-Type', 'video/x-nut')
+                self.send_header('Content-Type', 'video/mp4' if extension == 'mp4' else 'video/x-nut')
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 self.wfile.write(first)
-                LOG.info('Channel %s: first NUT bytes delivered after %.3fs',
+                LOG.info('Channel %s: first media bytes delivered after %.3fs',
                          key, time.monotonic() - request_start)
                 while chunk := process.stdout.read1(65536):
                     self.wfile.write(chunk)
@@ -365,7 +506,7 @@ if __name__ == '__main__':
         if urlsplit(config[field]).scheme not in ('http', 'https'):
             raise ValueError(f'{field} must be an HTTP(S) URL')
     bridge = Bridge(config)
-    LOG.info('Bitrate mode: %s', bridge.bitrate_mode)
+    LOG.info('Bitrate mode: %s; output container: %s', bridge.bitrate_mode, bridge.output_container)
     LOG.info('FFmpeg input timeout: %s seconds', config.get('ffmpeg_input_timeout_seconds', 30))
     LOG.info('FFmpeg input analysis: %ss, probe size %s bytes',
              config.get('ffmpeg_analyzeduration_seconds', 1), config.get('ffmpeg_probesize_bytes', 1_000_000))

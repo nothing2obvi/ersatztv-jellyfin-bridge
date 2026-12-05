@@ -14,7 +14,7 @@ can read. It can measure bitrates automatically or inject configured bitrate hin
 without probing the upstream stream.
 
 The bridge **remuxes, without transcoding**: FFmpeg copies the original encoded
-video and audio into a NUT container and adds bitrate metadata. It does not
+video and audio into a fragmented MP4 container and adds standard bitrate hints. It does not
 re-encode the audio or video, so there is no quality loss from the bridge.
 Jellyfin may remux the output again for clients, or transcode if client codec
 support or playback settings require it.
@@ -33,7 +33,7 @@ In my experience, Jellyfin uses Direct Play with this bridge as long as the stre
 - `ffmpeg_input_timeout_seconds: 30` sets FFmpeg input network I/O timeout in seconds (default: 30). This does not change FFprobe timeouts.
 - `ffmpeg_analyzeduration_seconds: 1` caps FFmpeg input analysis duration (default: 1 second).
 - `ffmpeg_probesize_bytes: 1000000` caps input inspection data (default: 1 MB). Raise either value if streams lose audio/video tracks or fail to initialize.
-- Startup timing diagnostics appear in logs: FFmpeg time to initial NUT output, request-to-first-byte, and time to first bytes delivered. These are bridge-side measurements, **not** Jellyfin client playback time.
+- Startup timing diagnostics appear in logs: FFmpeg time to initial media output, request-to-first-byte, and time to first bytes delivered. These are bridge-side measurements, **not** Jellyfin client playback time.
 - `bitrate_mode: fixed` skips FFprobe entirely, using `video_bitrate` and
   `audio_bitrate` from `config.yml`. This avoids probe-related 502 errors and can
   reduce startup delay, but FFmpeg can still fail if the source is unavailable.
@@ -41,7 +41,7 @@ In my experience, Jellyfin uses Direct Play with this bridge as long as the stre
   if no cached or measurable result is available. Probe retries/timeouts still
   affect startup latency.
 - Configured bitrates are **bits per second** (e.g. `6000000` = 6 Mbps),
-  written as `BPS` metadata for video/audio streams. They **do not** control
+  written as MP4 `btrt` bitrate hints (or `BPS` tags with NUT output). They **do not** control
   the actual output bitrate or re-encode content. Incorrect hints may affect
   Jellyfin's bitrate-limit and playback decisions. Use realistic values.
 - Set `bitrate_cache_seconds: 0` to keep each channel's first successful bitrate
@@ -49,7 +49,13 @@ In my experience, Jellyfin uses Direct Play with this bridge as long as the stre
   programs, so the cached value may become inaccurate and cause incorrect
   playback decisions near your Jellyfin bitrate limits. The cache is in memory
   and is cleared on restart.
-- Output uses NUT. Allow remuxing in Jellyfin for clients that need it.
+- Output defaults to fragmented MP4 (`output_container: mp4`) for broader Direct Play
+  compatibility. Input can remain MPEG-TS in ErsatzTV and Dispatcharr. Direct Play
+  still depends on client codec support, bitrate limits, and playback settings.
+- After upgrading from NUT, refresh Jellyfin's Live TV guide/channel data so it
+  reloads the M3U with `.mp4` URLs. Old `.nut` URLs continue serving legacy NUT.
+- Set `output_container: nut` to restore the previous output for codecs or clients
+  that do not work with fragmented MP4. Allow remuxing for clients that need it.
 - Only HTTP(S) inputs are supported. Subtitles (unless burned-in), data tracks, and per-channel
   HTTP header options are not forwarded.
 - Run on a trusted LAN; the proxy has no authentication.

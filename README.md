@@ -1,3 +1,11 @@
+> **Vibecoded project**
+>
+> This project was developed primarily through AI-assisted coding (vibecoding) for a personal self-hosted environment.
+>
+> **Tested with ErsatzTV:** integration verification is pending for this migration. The installed ErsatzTV Legacy version at migration was 26.15.0; an installed version alone is not a compatibility test.
+>
+> It works in its own environment, but has not been extensively tested across other configurations or versions. Use at your own discretion.
+
 # ersatztv-jellyfin-bridge
 
 **Disclaimer**: This project was vibe-coded with Codex. However, I use it all the time.
@@ -34,6 +42,15 @@ In my experience, Jellyfin uses Direct Play with this bridge as long as the stre
 - `ffmpeg_analyzeduration_seconds: 1` caps FFmpeg input analysis duration (default: 1 second).
 - `ffmpeg_probesize_bytes: 1000000` caps input inspection data (default: 1 MB). Raise either value if streams lose audio/video tracks or fail to initialize.
 - Startup timing diagnostics appear in logs: FFmpeg time to initial media output, request-to-first-byte, and time to first bytes delivered. These are bridge-side measurements, **not** Jellyfin client playback time.
+- `log_playback_bitrate: true` (default) logs measured output bitrate and advertised
+  video/audio hints **once per playback**, after at least 10 seconds of media.
+  The measurement uses FFmpeg's output bytes and media timestamps, includes container
+  overhead, and is an average of that opening sample. Short sessions may end before
+  a report is available. A background reader starts after the first bytes are sent;
+  this adds no probe or measurement wait before playback. It does not change the
+  advertised hints. Set `log_playback_bitrate: false` and restart to disable this
+  diagnostic and restore the previous FFmpeg command. No absolute zero-overhead
+  guarantee is possible.
 - `bitrate_mode: fixed` skips FFprobe entirely, using `video_bitrate` and
   `audio_bitrate` from `config.yml`. This avoids probe-related 502 errors and can
   reduce startup delay, but FFmpeg can still fail if the source is unavailable.
@@ -86,3 +103,47 @@ services:
 Run `docker compose up -d`, then add
 `http://YOUR-BRIDGE-HOST:8121/playlist.m3u` as an M3U tuner in Jellyfin.
 Restart the container after changing configuration.
+
+
+## Continuous-channel startup alignment
+
+For continuous MPEG-TS channels with H.264 video and ADTS AAC audio, set
+`keyframe_aligned_channels` to a list of channel keys taken from their bridge
+playlist URLs. The default is an empty list; other channels retain their original
+input handling. This setting does not change output URLs or bitrate hints.
+
+Each opted-in session waits for PAT/PMT and a video random-access point before
+remuxing. Earlier AAC frames are discarded at ADTS frame boundaries. The first
+retained audio PES keeps that frame's original timestamp; remaining encoded audio
+and video are copied without reencoding or a fixed audio offset. Audio PES packets
+are repacketized with continuous transport counters. Storage is bounded to the
+current and most recent complete AAC PES per track, transport tables and a partial
+TS packet. Startup waits up to 15 seconds for a keyframe, with a 30-second upstream
+read timeout. The internal aligned input route accepts loopback connections only.
+Multi-packet PAT/PMT, audio-PCR clocks, LATM and non-AAC audio are not supported by
+this opt-in path. Use it only with the stated source profile, not general IPTV.
+
+Why this is needed: joining a stream mid-GOP can leave audio preceding the first
+usable video keyframe in fragmented MP4, or fail video parameter discovery. Raising
+FFmpeg analysis limits does not remove that leading audio. Each reader gets an
+independent startup boundary; no shared broadcast process is restarted or sought.
+The wait ends at the next keyframe, rather than adding a fixed playback delay.
+
+Run `python -m unittest -v test_bridge test_join` with FFmpeg/FFprobe installed.
+Regression fixtures measure decoded flash/tone alignment after mid-GOP joins,
+check startup track gaps, encoded AAC preservation, timestamp wraparound, bounded
+storage and external access rejection. Captured concurrent source streams also
+retain matching packet timestamp differences across readers. These checks do not
+replace playback verification on a particular Android TV or Fire TV device.
+
+Deployment verification (December 16, 2026): 33 bridge regression checks passed
+with FFmpeg 8.0.1, including flash/tone fixtures with music present and absent.
+Measured onset error was at most 1 ms at 1 ms resolution. Sustained concurrent
+source captures, a throttled reader and rapid joins/disconnections preserved media
+packet cadence and relative timing. The operator confirmed that the original and
+newly joined Jellyfin Android TV / Fire TV viewers stayed synchronized. This does
+not establish compatibility with every client or upstream stream format.
+
+## Releases
+
+The public repository mirrors the canonical application implementation. Releases verify source and dependency parity with an existing AMD64/ARM64 image before assigning version tags to that immutable image index. The image builder maintains `latest`; public releases never rebuild or overwrite it. See `release-image.json` for the selected image digest.

@@ -5,3 +5,4 @@ __pycache__
 *.mkv
 config.yml
 *.nut
+AGENTS.md

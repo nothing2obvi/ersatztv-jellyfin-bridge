@@ -15,6 +15,10 @@ bitrate_mode: auto
 video_bitrate: 7500000
 audio_bitrate: 256000
 
+# Log measured output bitrate and advertised hints once per playback, after startup.
+# Disable to restore playback without this diagnostic.
+log_playback_bitrate: true
+
 # Automatic bitrate detection (only applies to auto/fallback modes)
 sample_seconds: 12
 bitrate_cache_seconds: 300
@@ -29,3 +33,7 @@ ffmpeg_input_timeout_seconds: 30
 # FFmpeg startup optimizations
 ffmpeg_analyzeduration_seconds: 1
 ffmpeg_probesize_bytes: 1000000
+
+# Opt-in startup alignment for continuous MPEG-TS H.264/ADTS AAC channels.
+# Use the channel key from its bridge playlist URL; leave empty for other inputs.
+keyframe_aligned_channels: []

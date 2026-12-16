@@ -1,0 +1,5 @@
+{
+  "version": "0.3.0",
+  "image": "ghcr.io/nothing2obvi/ersatztv-jellyfin-bridge",
+  "digest": "sha256:bc9025354e980dfb4b2eeb2dfa5ce0813c9173a1c0d333d4bdfb2f4e5cae56b3"
+}

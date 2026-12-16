@@ -1,8 +1,11 @@
 import json
+import os
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch, Mock
 from bridge import Bridge, handler, playlist, rates, probe_json, start_remux, fixed_metadata_args, ffmpeg_input_timeout_us, safe_ffmpeg_diagnostics
+from bridge import PlaybackBitrateLog
 
 class BridgeTests(unittest.TestCase):
     def test_default_ffmpeg_timeout_is_thirty_seconds(self):
@@ -134,7 +137,8 @@ class BridgeTests(unittest.TestCase):
             rates({'streams': [{'index': 0, 'codec_type': 'video'}]})
 
     def test_fixed_mode_skips_probe_and_sets_metadata(self):
-        bridge = Bridge({'bitrate_mode': 'fixed', 'video_bitrate': 6000000, 'audio_bitrate': 192000})
+        bridge = Bridge({'bitrate_mode': 'fixed', 'video_bitrate': 6000000, 'audio_bitrate': 192000,
+                         'log_playback_bitrate': False})
         bridge.entries['channel'] = ([], 'http://upstream.example/stream')
         request = object.__new__(handler(bridge))
         request.path = '/stream/channel.nut'
@@ -154,10 +158,13 @@ class BridgeTests(unittest.TestCase):
         self.assertIn('BPS=6000000', args)
         self.assertIn('-metadata:s:a', args)
         self.assertIn('BPS=192000', args)
+        self.assertNotIn('-progress', args)
+        self.assertFalse(remux.call_args.kwargs['log_bitrate'])
         self.assertEqual(request.send_response.call_args.args[0], 200)
 
     def test_fallback_mode_uses_fixed_metadata_on_probe_failure(self):
-        bridge = Bridge({'bitrate_mode': 'fallback', 'video_bitrate': 7000000, 'audio_bitrate': 128000})
+        bridge = Bridge({'bitrate_mode': 'fallback', 'video_bitrate': 7000000, 'audio_bitrate': 128000,
+                         'log_playback_bitrate': False})
         bridge.entries['channel'] = ([], 'http://upstream.example/stream')
         request = object.__new__(handler(bridge))
         request.path = '/stream/channel.nut'
@@ -192,6 +199,47 @@ class BridgeTests(unittest.TestCase):
 
     def test_legacy_mode_defaults_to_auto(self):
         self.assertEqual(Bridge({}).bitrate_mode, 'auto')
+
+class PlaybackBitrateTests(unittest.TestCase):
+    def test_reports_once_using_media_time_and_preserves_writer_offset(self):
+        with tempfile.TemporaryFile() as progress:
+            progress.write(b'total_size=1000\nout_time_us=0\nprogress=continue\n'
+                           b'total_size=10000000\nout_time_us=10000000\nprogress=continue\n'
+                           b'total_size=90000000\nout_time_us=20000000\nprogress=continue\n')
+            progress.flush()
+            writer_offset = progress.tell()
+            observer = PlaybackBitrateLog(os.dup(progress.fileno()), 'channel',
+                                          {b'vide': [7500000], b'soun': [256000]})
+            with patch.object(observer.stopped, 'wait', return_value=False), patch('bridge.LOG.info') as log:
+                observer.run()
+            self.assertEqual(progress.tell(), writer_offset)
+            log.assert_called_once()
+            self.assertEqual(log.call_args.args[2:4], (8.0, 10.0))
+            self.assertEqual(log.call_args.args[4:], ('7.500', '0.256'))
+            observer.close()
+
+    def test_logging_starts_after_first_bytes_and_does_not_probe(self):
+        bridge = Bridge({'bitrate_mode': 'fixed', 'video_bitrate': 7500000, 'audio_bitrate': 256000})
+        bridge.entries['channel'] = ([], 'http://upstream.example/stream')
+        request = object.__new__(handler(bridge))
+        request.path = '/stream/channel.mp4'
+        request.send_response = Mock()
+        request.send_header = Mock()
+        request.end_headers = Mock()
+        request.wfile = Mock()
+        process = Mock()
+        process.stdout.read1.return_value = b''
+        def create_observer(*args):
+            request.wfile.write.assert_called_once_with(b'first')
+            return Mock()
+        with patch.object(bridge, 'probe', side_effect=AssertionError('must not probe')), \
+                patch('bridge.start_remux', return_value=(process, b'first')) as remux, \
+                patch('bridge.PlaybackBitrateLog', side_effect=create_observer) as observer, \
+                patch('bridge.stop_process'):
+            request.do_GET()
+        self.assertTrue(remux.call_args.kwargs['log_bitrate'])
+        observer.assert_called_once()
+
 
 class LatencyConfigTests(unittest.TestCase):
     def test_defaults(self):
